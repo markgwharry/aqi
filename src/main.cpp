@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -45,6 +46,23 @@ float vocIndex    = 0.0f;   // crude gas-based index
 
 unsigned long lastReadMs = 0;
 const unsigned long SENSOR_INTERVAL_MS = 5000;  // 5 seconds
+
+// Skip first few BME readings while gas heater stabilizes
+const int BME_WARMUP_CYCLES = 3;
+int bmeReadCount = 0;
+
+// -------------------- VOC auto-calibration -----
+// Track the highest gas resistance seen as the clean-air baseline.
+// Starts at a conservative floor; real baseline builds up over first few minutes.
+float gasBaseline = 100000.0f;             // initial floor, will rise to actual clean-air level
+const float GAS_BASELINE_FLOOR = 100000.0f;
+const float DIRTY_AIR_GAS = 50000.0f;     // heavy VOC exposure (solvents, resin)
+const float BASELINE_DECAY = 0.9999f;     // very slow decay so baseline tracks sensor drift
+
+// -------------------- PM stale tracking --------
+int pmFailCount = 0;
+const int PM_STALE_THRESHOLD = 6;  // 6 consecutive failures = 30s with no data
+bool pmStale = false;
 
 // -------------------- Air quality state --------
 enum AirQualityState {
@@ -151,8 +169,20 @@ void loop() {
 
     // 1) Read PM sensor
     bool pmOk = readPMSA003();
-    if (!pmOk) {
-      Serial.println(F("PMSA003: no valid frame"));
+    if (pmOk) {
+      pmFailCount = 0;
+      pmStale = false;
+    } else {
+      pmFailCount++;
+      Serial.print(F("PMSA003: no valid frame ("));
+      Serial.print(pmFailCount);
+      Serial.println(F(" consecutive)"));
+      if (pmFailCount >= PM_STALE_THRESHOLD) {
+        pmStale = true;
+        pm1_0 = 0.0f;
+        pm2_5 = 0.0f;
+        pm10  = 0.0f;
+      }
     }
 
     // 2) Read BME688
@@ -161,22 +191,22 @@ void loop() {
     // 3) Classify air quality
     currentState = calculateAirQualityState();
 
-    // 4) Blink banner in warning/danger
-    bool blinkWarning = false;
-    if (currentState >= AQ_WARNING) {
-      blinkWarning = ((now / 500) % 2 == 0);
-    }
-
-    // 5) Update OLED
-    drawOledScreen(currentState, blinkWarning);
-
     // Debug print
     Serial.print(F("PM2.5=")); Serial.print(pm2_5);
+    if (pmStale) Serial.print(F(" [STALE]"));
     Serial.print(F(" ug/m3, VOC idx=")); Serial.print(vocIndex);
+    Serial.print(F(" (baseline=")); Serial.print(gasBaseline, 0); Serial.print(F(")"));
     Serial.print(F(", T=")); Serial.print(temperature);
     Serial.print(F("C, RH=")); Serial.print(humidity);
     Serial.print(F("%, state=")); Serial.println((int)currentState);
   }
+
+  // Update OLED every loop iteration so blink actually animates
+  bool blinkWarning = false;
+  if (currentState >= AQ_WARNING) {
+    blinkWarning = ((millis() / 500) % 2 == 0);
+  }
+  drawOledScreen(currentState, blinkWarning);
 
   server.handleClient();
   delay(10);
@@ -271,28 +301,58 @@ void readBME688() {
   humidity    = bme.humidity;
   gasOhms     = bme.gas_resistance;
 
-// 🔍 Print the raw gas resistance
-Serial.print("Gas resistance: ");
-Serial.print(gasOhms);
-Serial.println(" ohms");
+  bmeReadCount++;
+
+  Serial.print(F("Gas resistance: "));
+  Serial.print(gasOhms, 0);
+  Serial.print(F(" ohms (reading #"));
+  Serial.print(bmeReadCount);
+  Serial.println(F(")"));
+
+  if (gasOhms <= 0.0f) {
+    Serial.println(F("BME688: gas heater not ready, skipping VOC"));
+    vocIndex = 0.0f;
+    return;
+  }
+
+  if (bmeReadCount <= BME_WARMUP_CYCLES) {
+    Serial.println(F("BME688: warming up, skipping VOC"));
+    vocIndex = 0.0f;
+    return;
+  }
+
+  // Update auto-calibrating baseline: if this is a new high, adopt it.
+  // Apply slow decay so baseline tracks long-term sensor drift.
+  gasBaseline *= BASELINE_DECAY;
+  if (gasOhms > gasBaseline) {
+    gasBaseline = gasOhms;
+  }
+  if (gasBaseline < GAS_BASELINE_FLOOR) {
+    gasBaseline = GAS_BASELINE_FLOOR;
+  }
 
   vocIndex = computeVocIndex(gasOhms);
 }
 
-// Map gas resistance to a crude VOC index (0 good → 500 bad)
+// Map gas resistance to a crude VOC index (0 good -> 500 bad)
+// Higher resistance = cleaner air, lower resistance = more VOCs
+// Uses auto-calibrated gasBaseline as the clean-air reference
 float computeVocIndex(float gasResistanceOhms) {
-  // Calibrated using your baseline of ~42kΩ
-  const float CLEAN_AIR_GAS = 42000.0f;   // your room's normal level
-  const float DIRTY_AIR_GAS = 8000.0f;    // typical VOC-heavy air (IPA, resin)
-  
+  float cleanAir = gasBaseline;
+
+  // Ensure a minimum usable range between clean and dirty
+  if (cleanAir - DIRTY_AIR_GAS < 10000.0f) {
+    cleanAir = DIRTY_AIR_GAS + 10000.0f;
+  }
+
   float g = gasResistanceOhms;
 
   // Clamp values
-  if (g > CLEAN_AIR_GAS) g = CLEAN_AIR_GAS;
+  if (g > cleanAir) g = cleanAir;
   if (g < DIRTY_AIR_GAS) g = DIRTY_AIR_GAS;
 
   // Map clean -> 0, dirty -> 500
-  float norm = (CLEAN_AIR_GAS - g) / (CLEAN_AIR_GAS - DIRTY_AIR_GAS);
+  float norm = (cleanAir - g) / (cleanAir - DIRTY_AIR_GAS);
   float idx = norm * 500.0f;
 
   return idx;
@@ -353,7 +413,11 @@ void drawOledScreen(AirQualityState state, bool blinkWarning) {
   u8g2.setFont(u8g2_font_6x12_tf);
 
   char line[32];
-  snprintf(line, sizeof(line), "PM2.5: %.1f ug/m3", pm2_5);
+  if (pmStale) {
+    snprintf(line, sizeof(line), "PM2.5: --- ug/m3");
+  } else {
+    snprintf(line, sizeof(line), "PM2.5: %.1f ug/m3", pm2_5);
+  }
   u8g2.drawStr(0, 36, line);
 
   snprintf(line, sizeof(line), "VOC idx: %.0f", vocIndex);
