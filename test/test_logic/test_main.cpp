@@ -101,6 +101,10 @@ void test_trend_keeps_last_hour() {
   TEST_ASSERT_EQUAL(60, t.size());
   TEST_ASSERT_EQUAL_FLOAT(15, t.at(0));
   TEST_ASSERT_EQUAL_FLOAT(74, t.peak());
+  t.add(NAN);                                   // sensor out for a minute
+  TEST_ASSERT_EQUAL(60, t.size());
+  TEST_ASSERT_EQUAL_FLOAT(16, t.at(0));
+  TEST_ASSERT_EQUAL_FLOAT(74, t.peak());
 }
 
 int main() {

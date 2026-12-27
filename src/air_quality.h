@@ -74,7 +74,7 @@ class GasIndex {
 };
 
 // -------------------- PM2.5 trend --------------------
-// One point per minute, for the line on the screen.
+// One point per minute, for the line on the screen. NAN marks a minute with no reading.
 class Trend {
  public:
   static const int SIZE = 60;

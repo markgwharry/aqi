@@ -45,6 +45,7 @@ GasIndex gas;
 Trend trend;
 
 bool pmSeen = false;
+bool pmWarm = false;   // latched, so millis() wrapping after 49 days does not restart it
 uint32_t pmLastMs = 0;
 
 bool bmeStarted = false;
@@ -55,7 +56,7 @@ float temperature = 0, humidity = 0, gasOhms = 0, vocIndex = 0;
 bool gasSeen = false;
 uint32_t gasLastMs = 0;
 
-bool pmOk()  { return pmSeen && millis() >= PMS_WARMUP_MS && millis() - pmLastMs < PMS_TIMEOUT_MS; }
+bool pmOk()  { return pmSeen && pmWarm && millis() - pmLastMs < PMS_TIMEOUT_MS; }
 bool bmeOk() { return bmeSeen && millis() - bmeLastMs < BME_TIMEOUT_MS; }
 bool gasOk() { return gasSeen && millis() - gasLastMs < BME_TIMEOUT_MS; }
 
@@ -150,7 +151,7 @@ void updateScreen() {
   ScreenData d;
   d.state = currentState();
   d.pmOk = pmOk();
-  d.pmWarming = millis() < PMS_WARMUP_MS;
+  d.pmWarming = !pmWarm;
   d.pm2_5 = pms.reading().pm2_5;
   d.gasOk = gasOk();
   d.gasWarming = bmeOk() && !d.gasOk;
@@ -201,6 +202,7 @@ void loop() {
   static uint32_t lastBme = 0, lastTrend = 0, lastSave = 0, lastDraw = 0;
   static bool first = true;
   uint32_t now = millis();
+  if (now >= PMS_WARMUP_MS) pmWarm = true;
 
   // Take every waiting frame, so the reading is always the newest
   while (Serial1.available()) {
@@ -215,9 +217,9 @@ void loop() {
     readBme();
     logReadings();
   }
-  if (now - lastTrend >= TREND_INTERVAL_MS && pmOk()) {
+  if (now - lastTrend >= TREND_INTERVAL_MS) {
     lastTrend = now;
-    trend.add(pms.reading().pm2_5);
+    trend.add(pmOk() ? pms.reading().pm2_5 : NAN);
   }
   if (now - lastSave >= SAVE_INTERVAL_MS && gasSeen) {
     lastSave = now;

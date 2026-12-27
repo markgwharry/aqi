@@ -63,6 +63,7 @@ inline void drawScreen(U8G2& g, const ScreenData& d, const Trend& trend) {
   const int BASE = 60, H = 18;
   float top = fmaxf(35.0f, trend.peak());
   for (int i = 1; i < trend.size(); i++) {
+    if (isnan(trend.at(i - 1)) || isnan(trend.at(i))) continue;  // leave a gap
     int y0 = BASE - (int)lroundf(H * trend.at(i - 1) / top);
     int y1 = BASE - (int)lroundf(H * trend.at(i) / top);
     g.drawLine(RX + 1 + i, y0, RX + 2 + i, y1);
