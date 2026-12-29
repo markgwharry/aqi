@@ -1,36 +1,56 @@
-# Garage Air Quality Monitor
+# Air Quality Monitor
 
-Small ESP32-C3 sketch that watches particulate matter and VOCs in my garage using a PMSA003 laser dust sensor, a BME688 gas/temperature/humidity sensor, and a 128x64 SH1106 OLED. Readings are shown on the display and printed over serial for logging/debugging.
+A small ESP32 monitor for dust and fumes, made for a room with 3D printers in it. It uses a PMSA003 laser dust sensor, a BME688 gas/temperature/humidity sensor and a 1.3" 128x64 SH1106 OLED. Readings show on the screen, over serial, and as JSON over WiFi.
 
-## Features
-- Reads PM1.0 / PM2.5 / PM10 from a PMSA003 over UART.
-- Reads temperature, humidity, and gas resistance from a BME688 on a second I2C bus.
-- Computes a crude VOC index (0–500) from gas resistance using a simple linear map.
-- Classifies air quality (GOOD → OK → WARN → DANGER) based on PM2.5 and VOC thresholds and blinks the OLED banner in warning states.
-- Updates every 5 seconds and logs measurements at 115200 baud.
+It shows trends. It is not a safety instrument: most particles from FDM printing are ultrafine (under 0.1 µm), and the PMSA003 only starts to see particles at about 0.3 µm.
 
-## Hardware
-- MCU: ESP32-C3 dev board.
-- Sensors: BME688 (Adafruit BME680 driver) and PMSA003.
-- Display: 128x64 SH1106 using the U8g2 library.
+## Wiring
 
-### Wiring
-- **OLED (default I2C bus):** SDA `GPIO20`, SCL `GPIO21`.
-- **BME688 (second I2C bus):** SDA `GPIO3`, SCL `GPIO4`, address `0x76` (change to `0x77` in code if needed).
-- **PMSA003 UART:** ESP32-C3 `RX1 GPIO6` ← PMSA003 TX, `TX1 GPIO7` → PMSA003 RX (TX wire optional). 9600 baud, 8N1.
-- Power sensors according to their breakout (typically 5V + GND for PMSA003, 3.3V for BME688 and OLED).
+The OLED and BME688 share one I2C bus, because the ESP32-C3 has only one I2C controller. Their addresses differ (`0x3C`, and `0x76` or `0x77`), so they don't clash.
 
-## Firmware Setup
-1) Arduino IDE (or Arduino CLI) with ESP32 board support installed.  
-2) Libraries: `U8g2`, `Adafruit BME680` (works for BME688).  
-3) Open `soil.ino`, select your ESP32-C3 board, and flash.  
-4) Open Serial Monitor at 115200 baud to see raw readings.
+| Signal | ESP32-C3 | XIAO ESP32S3 |
+|---|---|---|
+| SDA (OLED and BME688) | GPIO3 | D4 (GPIO5) |
+| SCL (OLED and BME688) | GPIO4 | D5 (GPIO6) |
+| PMSA003 TX | GPIO6 | D7 (GPIO44) |
+| PMSA003 RX (optional) | GPIO7 | D6 (GPIO43) |
 
-## Tuning Notes
-- VOC baseline is set with `CLEAN_AIR_GAS = 42000` and `DIRTY_AIR_GAS = 8000` inside `computeVocIndex()`. Adjust if your room’s “normal” gas resistance differs.
-- Air quality thresholds live in `calculateAirQualityState()`; tweak PM2.5 and VOC cutoffs to match your comfort level or local guidance.
-- If the BME688 is on address `0x77`, change the `bme.begin` call accordingly.
+The PMSA003 needs 5 V. Run the BME688 and OLED from 3.3 V.
 
-## What You’ll See
-- OLED shows the status banner plus PM2.5, VOC index, temperature, and humidity. In WARN/DANGER the banner text blinks.
-- Serial output logs each cycle: `PM2.5=..., VOC idx=..., T=..., RH=..., state=...`.
+**Changing over from the older wiring:** the OLED used to be on GPIO20 (SDA) and GPIO21 (SCL). Move those two wires to GPIO3 and GPIO4, alongside the BME688's.
+
+## Flashing
+
+1. Install [PlatformIO](https://platformio.org/).
+2. Set `WIFI_SSID` and `WIFI_PASS` in `src/main.cpp`. It also runs without WiFi.
+3. Flash with `pio run -e esp32c3 -t upload`, or `-e xiao_s3` for the XIAO.
+4. Watch the log with `pio device monitor`.
+
+`pio test -e native` runs the logic tests on your computer.
+
+## Screen
+
+- Left: PM2.5 in µg/m³.
+- Right: overall status, gas index, temperature and humidity, then PM2.5 over the last hour.
+- `- - -` as the status means a sensor is missing or warming up. It says GOOD or OK only when both sensors are working. WARN and DANGER blink.
+
+The dust sensor takes 30 seconds to warm up, and the gas sensor 5 minutes.
+
+## Gas index
+
+0 is the cleanest air the unit has seen lately, and 500 is when gas resistance has dropped five-fold from that. It has an approximate correction for humidity. It is relative, so it can't name a gas or give a concentration.
+
+It learns the baseline over its first 24 hours, and shows `~` before the number until then. Start it in a well-aired room with no printer running. The baseline is saved every hour, survives power cuts, and fades with a 30-day half-life.
+
+## Thresholds
+
+| | GOOD | OK | WARN | DANGER |
+|---|---|---|---|---|
+| PM2.5 (µg/m³) | < 12 | < 35 | < 55 | 55+ |
+| Gas index | < 100 | < 200 | < 350 | 350+ |
+
+The worse of the two sets the status. Change them in `src/air_quality.h`.
+
+## JSON API
+
+`GET http://<ip>/` (the address shows on the screen at startup). A reading that isn't available is `null`, and `air_quality` is then `UNKNOWN` unless the other sensor is at WARNING or above. `voc_learned` turns true after the first 24 hours.

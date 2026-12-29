@@ -2,8 +2,13 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
 #include <U8g2lib.h>
 #include <Adafruit_BME680.h>
+
+#include "air_quality.h"
+#include "pms_parser.h"
+#include "screen.h"
 
 // -------------------- WiFi ---------------------
 const char* WIFI_SSID = "YOUR_SSID";
@@ -11,420 +16,222 @@ const char* WIFI_PASS = "YOUR_PASSWORD";
 
 WebServer server(80);
 
-// -------------------- Pins --------------------
-const int OLED_SDA = 20;
-const int OLED_SCL = 21;
+// -------------------- Pins ---------------------
+// Set per board in platformio.ini. The OLED and BME688 share one I2C bus,
+// because the ESP32-C3 has only one I2C controller.
+const int I2C_SDA    = PIN_I2C_SDA;
+const int I2C_SCL    = PIN_I2C_SCL;
+const int PMS_RX_PIN = PIN_PMS_RX;   // <- PMSA003 TX
+const int PMS_TX_PIN = PIN_PMS_TX;   // -> PMSA003 RX (optional)
 
-const int BME_SDA  = 3;
-const int BME_SCL  = 4;
+// -------------------- Timing -------------------
+const uint32_t BME_INTERVAL_MS   = 5000;
+const uint32_t PMS_WARMUP_MS     = 30000;           // fan spin-up, from Plantower's manual
+const uint32_t PMS_TIMEOUT_MS    = 10000;           // it sends at least every 2.3 s
+const uint32_t GAS_WARMUP_MS     = 5UL * 60 * 1000;
+const uint32_t BME_TIMEOUT_MS    = 30000;
+const uint32_t TREND_INTERVAL_MS = 60000;
+const uint32_t SAVE_INTERVAL_MS  = 60UL * 60 * 1000;
+const uint32_t BLINK_MS          = 500;
 
-const int PMS_RX_PIN = 6;  // ESP32-C3 RX1  <- PMSA003 TX
-const int PMS_TX_PIN = 7;  // ESP32-C3 TX1  -> PMSA003 RX (optional)
+// -------------------- Devices ------------------
+U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+Adafruit_BME680 bme(&Wire);   // also drives the BME688
+Preferences prefs;
 
-// -------------------- I2C buses ----------------
-TwoWire WireBME = TwoWire(1);   // second I2C bus for BME688
+// -------------------- State --------------------
+PmsParser pms;
+GasIndex gas;
+Trend trend;
 
-// -------------------- OLED (SH1106 via U8g2) ---
-U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(
-  U8G2_R0,
-  U8X8_PIN_NONE
-);
+bool pmSeen = false;
+bool pmWarm = false;   // latched, so millis() wrapping after 49 days does not restart it
+uint32_t pmLastMs = 0;
+
+bool bmeStarted = false;
+bool bmeSeen = false;
+uint32_t bmeLastMs = 0;
+uint32_t bmeStartMs = 0;
+float temperature = 0, humidity = 0, gasOhms = 0, vocIndex = 0;
+bool gasSeen = false;
+uint32_t gasLastMs = 0;
+
+bool pmOk()  { return pmSeen && pmWarm && millis() - pmLastMs < PMS_TIMEOUT_MS; }
+bool bmeOk() { return bmeSeen && millis() - bmeLastMs < BME_TIMEOUT_MS; }
+bool gasOk() { return gasSeen && millis() - gasLastMs < BME_TIMEOUT_MS; }
+
+AirQualityState currentState() {
+  return overallState(pmOk(), pms.reading().pm2_5, gasOk(), vocIndex);
+}
 
 // -------------------- BME688 -------------------
-Adafruit_BME680 bme;   // BME688 works with this driver
-bool bmePresent = false;
-
-// -------------------- Measurements -------------
-float pm1_0 = 0.0f;
-float pm2_5 = 0.0f;
-float pm10  = 0.0f;
-
-float temperature = 0.0f;
-float humidity    = 0.0f;
-float gasOhms     = 0.0f;
-float vocIndex    = 0.0f;   // crude gas-based index
-
-unsigned long lastReadMs = 0;
-const unsigned long SENSOR_INTERVAL_MS = 5000;  // 5 seconds
-
-// Skip first few BME readings while gas heater stabilizes
-const int BME_WARMUP_CYCLES = 3;
-int bmeReadCount = 0;
-
-// -------------------- VOC auto-calibration -----
-// Track the highest gas resistance seen as the clean-air baseline.
-// Starts at a conservative floor; real baseline builds up over first few minutes.
-float gasBaseline = 100000.0f;             // initial floor, will rise to actual clean-air level
-const float GAS_BASELINE_FLOOR = 100000.0f;
-const float DIRTY_AIR_GAS = 50000.0f;     // heavy VOC exposure (solvents, resin)
-const float BASELINE_DECAY = 0.9999f;     // very slow decay so baseline tracks sensor drift
-
-// -------------------- PM stale tracking --------
-int pmFailCount = 0;
-const int PM_STALE_THRESHOLD = 6;  // 6 consecutive failures = 30s with no data
-bool pmStale = false;
-
-// -------------------- Air quality state --------
-enum AirQualityState {
-  AQ_GOOD,
-  AQ_MODERATE,
-  AQ_WARNING,
-  AQ_DANGEROUS
-};
-
-AirQualityState currentState = AQ_GOOD;
-
-// -------------------- Forward declarations -----
-bool readPMSA003();
-void readBME688();
-float computeVocIndex(float gasResistanceOhms);
-AirQualityState calculateAirQualityState();
-void drawOledScreen(AirQualityState state, bool blinkWarning);
-void handleDataRequest();
-
-String wifiIPAddress = "";
-
-// =================================================
-// setup()
-// =================================================
-void setup() {
-  Serial.begin(115200);
-  delay(200);
-
-  // I2C for OLED
-  Wire.begin(OLED_SDA, OLED_SCL);
-
-  // OLED init (U8g2)
-  u8g2.begin();
-
-  // I2C for BME688
-  WireBME.begin(BME_SDA, BME_SCL);
-
-  // BME688 init on WireBME
-  if (!bme.begin(0x76, &WireBME)) {   // change to 0x77 if needed
-    Serial.println(F("BME688 not found at 0x76"));
-    bmePresent = false;
-  } else {
-    bmePresent = true;
-    bme.setTemperatureOversampling(BME680_OS_8X);
-    bme.setHumidityOversampling(BME680_OS_2X);
-    bme.setPressureOversampling(BME680_OS_4X);
-    bme.setIIRFilterSize(BME680_FILTER_SIZE_3);
-    bme.setGasHeater(320, 150);  // 320°C for 150 ms
-  }
-
-  // PMSA003 UART
-  Serial1.begin(9600, SERIAL_8N1, PMS_RX_PIN, PMS_TX_PIN);
-
-  // Splash
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(0, 12, "Garage AQ monitor");
-  u8g2.drawStr(0, 28, "Connecting WiFi...");
-  u8g2.sendBuffer();
-
-  // WiFi connection
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print(F("Connecting to WiFi"));
-
-  unsigned long wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiIPAddress = WiFi.localIP().toString();
-    Serial.print(F("WiFi connected, IP: "));
-    Serial.println(wifiIPAddress);
-  } else {
-    wifiIPAddress = "No WiFi";
-    Serial.println(F("WiFi connection failed"));
-  }
-
-  // HTTP server
-  server.on("/", handleDataRequest);
-  server.begin();
-  Serial.println(F("HTTP server started"));
-
-  // Show IP on splash
-  u8g2.clearBuffer();
-  u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(0, 12, "Garage AQ monitor");
-  u8g2.drawStr(0, 28, wifiIPAddress.c_str());
-  u8g2.sendBuffer();
-  delay(1500);
+bool startBme() {
+  // Pimoroni's board is 0x76, or 0x77 with its ADDR trace cut
+  if (!bme.begin(0x76) && !bme.begin(0x77)) return false;
+  bme.setTemperatureOversampling(BME680_OS_8X);
+  bme.setHumidityOversampling(BME680_OS_2X);
+  bme.setPressureOversampling(BME680_OS_4X);
+  bme.setIIRFilterSize(BME680_FILTER_SIZE_3);
+  bme.setGasHeater(320, 150);  // 320 C for 150 ms
+  bmeStartMs = millis();
+  gasSeen = false;
+  return true;
 }
 
-// =================================================
-// loop()
-// =================================================
-void loop() {
-  unsigned long now = millis();
-
-  if (now - lastReadMs >= SENSOR_INTERVAL_MS) {
-    lastReadMs = now;
-
-    // 1) Read PM sensor
-    bool pmOk = readPMSA003();
-    if (pmOk) {
-      pmFailCount = 0;
-      pmStale = false;
-    } else {
-      pmFailCount++;
-      Serial.print(F("PMSA003: no valid frame ("));
-      Serial.print(pmFailCount);
-      Serial.println(F(" consecutive)"));
-      if (pmFailCount >= PM_STALE_THRESHOLD) {
-        pmStale = true;
-        pm1_0 = 0.0f;
-        pm2_5 = 0.0f;
-        pm10  = 0.0f;
-      }
+void readBme() {
+  if (!bmeStarted || (bmeSeen && !bmeOk())) {
+    bmeSeen = false;
+    bmeStarted = startBme();
+    if (!bmeStarted) {
+      Serial.println(F("BME688 not found at 0x76 or 0x77"));
+      return;
     }
-
-    // 2) Read BME688
-    readBME688();
-
-    // 3) Classify air quality
-    currentState = calculateAirQualityState();
-
-    // Debug print
-    Serial.print(F("PM2.5=")); Serial.print(pm2_5);
-    if (pmStale) Serial.print(F(" [STALE]"));
-    Serial.print(F(" ug/m3, VOC idx=")); Serial.print(vocIndex);
-    Serial.print(F(" (baseline=")); Serial.print(gasBaseline, 0); Serial.print(F(")"));
-    Serial.print(F(", T=")); Serial.print(temperature);
-    Serial.print(F("C, RH=")); Serial.print(humidity);
-    Serial.print(F("%, state=")); Serial.println((int)currentState);
   }
-
-  // Update OLED every loop iteration so blink actually animates
-  bool blinkWarning = false;
-  if (currentState >= AQ_WARNING) {
-    blinkWarning = ((millis() / 500) % 2 == 0);
+  if (!bme.performReading()) {
+    Serial.println(F("BME688 reading failed"));
+    if (!bmeSeen) bmeStarted = false;  // never worked since it started, so start over
+    return;
   }
-  drawOledScreen(currentState, blinkWarning);
+  uint32_t now = millis();
+  temperature = bme.temperature;
+  humidity = bme.humidity;
+  gasOhms = bme.gas_resistance;
+  bmeSeen = true;
+  bmeLastMs = now;
 
-  server.handleClient();
-  delay(10);
+  // The heater needs a few minutes; learning from it earlier would skew the baseline
+  if (gasOhms <= 0 || now - bmeStartMs < GAS_WARMUP_MS) return;
+  float dtHours = (gasOk() ? now - gasLastMs : BME_INTERVAL_MS) / 3600000.0f;
+  vocIndex = gas.update(gasOhms, temperature, humidity, dtHours);
+  gasSeen = true;
+  gasLastMs = now;
 }
 
-// =================================================
-// HTTP JSON handler
-// =================================================
-void handleDataRequest() {
-  const char* stateStr;
-  switch (currentState) {
-    case AQ_GOOD:      stateStr = "GOOD";      break;
-    case AQ_MODERATE:  stateStr = "MODERATE";   break;
-    case AQ_WARNING:   stateStr = "WARNING";    break;
-    case AQ_DANGEROUS: stateStr = "DANGEROUS";  break;
-    default:           stateStr = "UNKNOWN";    break;
+// -------------------- HTTP JSON ----------------
+// Readings that aren't available are null, so a fault never looks like clean air.
+String num(bool ok, float v, int decimals) { return ok ? String(v, decimals) : String("null"); }
+
+const char* stateName(AirQualityState s) {
+  switch (s) {
+    case AQ_GOOD:      return "GOOD";
+    case AQ_MODERATE:  return "MODERATE";
+    case AQ_WARNING:   return "WARNING";
+    case AQ_DANGEROUS: return "DANGEROUS";
+    default:           return "UNKNOWN";
   }
+}
 
-  char json[512];
-  snprintf(json, sizeof(json),
-    "{"
-    "\"pm1_0\":%.1f,"
-    "\"pm2_5\":%.1f,"
-    "\"pm10\":%.1f,"
-    "\"temperature\":%.1f,"
-    "\"humidity\":%.1f,"
-    "\"gas_resistance_ohms\":%.0f,"
-    "\"voc_index\":%.0f,"
-    "\"air_quality\":\"%s\","
-    "\"uptime_ms\":%lu"
-    "}",
-    pm1_0, pm2_5, pm10,
-    temperature, humidity, gasOhms,
-    vocIndex, stateStr, millis()
-  );
-
+void handleDataRequest() {
+  const PmsReading& p = pms.reading();
+  String json = "{";
+  json += "\"pm1_0\":" + num(pmOk(), p.pm1_0, 1);
+  json += ",\"pm2_5\":" + num(pmOk(), p.pm2_5, 1);
+  json += ",\"pm10\":" + num(pmOk(), p.pm10, 1);
+  json += ",\"temperature\":" + num(bmeOk(), temperature, 1);
+  json += ",\"humidity\":" + num(bmeOk(), humidity, 1);
+  json += ",\"gas_resistance_ohms\":" + num(bmeOk(), gasOhms, 0);
+  json += ",\"voc_index\":" + num(gasOk(), vocIndex, 0);
+  json += ",\"voc_learned\":" + String(gas.learned() ? "true" : "false");
+  json += ",\"air_quality\":\"" + String(stateName(currentState())) + "\"";
+  json += ",\"uptime_ms\":" + String(millis()) + "}";
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.send(200, "application/json", json);
 }
 
-// =================================================
-// PMSA003 reading
-// =================================================
-bool readPMSA003() {
-  const int FRAME_LEN = 32;
+// -------------------- Screen -------------------
+void splash(const char* line) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x12_tf);
+  u8g2.drawStr(0, 12, "Air quality monitor");
+  u8g2.drawStr(0, 28, line);
+  u8g2.sendBuffer();
+}
 
-  if (Serial1.available() < FRAME_LEN) {
-    return false;
-  }
+void updateScreen() {
+  ScreenData d;
+  d.state = currentState();
+  d.pmOk = pmOk();
+  d.pmWarming = !pmWarm;
+  d.pm2_5 = pms.reading().pm2_5;
+  d.gasOk = gasOk();
+  d.gasWarming = bmeOk() && !d.gasOk;
+  d.gasLearned = gas.learned();
+  d.gasIndex = vocIndex;
+  d.climateOk = bmeOk();
+  d.temperature = temperature;
+  d.humidity = humidity;
+  d.blinkOff = d.state >= AQ_WARNING && (millis() / BLINK_MS) % 2;
+  drawScreen(u8g2, d, trend);
+}
 
-  uint8_t buffer[FRAME_LEN];
+void logReadings() {
+  Serial.printf("PM2.5=%s ug/m3, gas=%s (%.0f ohm, baseline %.0f after %.1f h), T=%s C, RH=%s %%, %s\n",
+                num(pmOk(), pms.reading().pm2_5, 0).c_str(), num(gasOk(), vocIndex, 0).c_str(),
+                gasOhms, gas.baseline(), gas.hours(),
+                num(bmeOk(), temperature, 1).c_str(), num(bmeOk(), humidity, 0).c_str(),
+                stateName(currentState()));
+}
 
-  // Sync to 0x42 0x4D header
-  while (Serial1.available() >= FRAME_LEN) {
-    if (Serial1.peek() == 0x42) {
-      Serial1.readBytes(buffer, FRAME_LEN);
-      if (buffer[0] == 0x42 && buffer[1] == 0x4D) {
-        // Checksum
-        uint16_t sum = 0;
-        for (int i = 0; i < FRAME_LEN - 2; i++) {
-          sum += buffer[i];
-        }
-        uint16_t checksum = ((uint16_t)buffer[FRAME_LEN - 2] << 8) | buffer[FRAME_LEN - 1];
-        if (sum == checksum) {
-          pm1_0 = ((uint16_t)buffer[10] << 8) | buffer[11];
-          pm2_5 = ((uint16_t)buffer[12] << 8) | buffer[13];
-          pm10  = ((uint16_t)buffer[14] << 8) | buffer[15];
-          return true;
-        } else {
-          return false; // bad checksum
-        }
-      }
-    } else {
-      Serial1.read();  // discard one byte and resync
+// -------------------- setup / loop -------------
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  u8g2.begin();
+  Serial1.begin(9600, SERIAL_8N1, PMS_RX_PIN, PMS_TX_PIN);
+
+  prefs.begin("aqi", false);
+  gas.restore(prefs.getFloat("gas_base", 0), prefs.getFloat("gas_hours", 0));
+
+  splash("Connecting WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(250);
+  String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("No WiFi");
+  Serial.println(ip);
+
+  server.on("/", handleDataRequest);
+  server.begin();
+  splash(ip.c_str());
+  delay(1500);
+}
+
+void loop() {
+  static uint32_t lastBme = 0, lastTrend = 0, lastSave = 0, lastDraw = 0;
+  static bool first = true;
+  uint32_t now = millis();
+  if (now >= PMS_WARMUP_MS) pmWarm = true;
+
+  // Take every waiting frame, so the reading is always the newest
+  while (Serial1.available()) {
+    if (pms.feed(Serial1.read())) {
+      pmSeen = true;
+      pmLastMs = millis();
     }
   }
-  return false;
-}
 
-// =================================================
-// BME688 reading
-// =================================================
-void readBME688() {
-  if (!bmePresent) return;
-
-  if (!bme.performReading()) {
-    Serial.println(F("BME688 reading failed"));
-    return;
+  if (first || now - lastBme >= BME_INTERVAL_MS) {
+    lastBme = now;
+    readBme();
+    logReadings();
   }
-
-  temperature = bme.temperature;
-  humidity    = bme.humidity;
-  gasOhms     = bme.gas_resistance;
-
-  bmeReadCount++;
-
-  Serial.print(F("Gas resistance: "));
-  Serial.print(gasOhms, 0);
-  Serial.print(F(" ohms (reading #"));
-  Serial.print(bmeReadCount);
-  Serial.println(F(")"));
-
-  if (gasOhms <= 0.0f) {
-    Serial.println(F("BME688: gas heater not ready, skipping VOC"));
-    vocIndex = 0.0f;
-    return;
+  if (now - lastTrend >= TREND_INTERVAL_MS) {
+    lastTrend = now;
+    trend.add(pmOk() ? pms.reading().pm2_5 : NAN);
   }
-
-  if (bmeReadCount <= BME_WARMUP_CYCLES) {
-    Serial.println(F("BME688: warming up, skipping VOC"));
-    vocIndex = 0.0f;
-    return;
+  if (now - lastSave >= SAVE_INTERVAL_MS && gasSeen) {
+    lastSave = now;
+    prefs.putFloat("gas_base", gas.baseline());
+    prefs.putFloat("gas_hours", gas.hours());
   }
-
-  // Update auto-calibrating baseline: if this is a new high, adopt it.
-  // Apply slow decay so baseline tracks long-term sensor drift.
-  gasBaseline *= BASELINE_DECAY;
-  if (gasOhms > gasBaseline) {
-    gasBaseline = gasOhms;
+  if (first || now - lastDraw >= BLINK_MS) {
+    lastDraw = now;
+    updateScreen();
   }
-  if (gasBaseline < GAS_BASELINE_FLOOR) {
-    gasBaseline = GAS_BASELINE_FLOOR;
-  }
+  first = false;
 
-  vocIndex = computeVocIndex(gasOhms);
-}
-
-// Map gas resistance to a crude VOC index (0 good -> 500 bad)
-// Higher resistance = cleaner air, lower resistance = more VOCs
-// Uses auto-calibrated gasBaseline as the clean-air reference
-float computeVocIndex(float gasResistanceOhms) {
-  float cleanAir = gasBaseline;
-
-  // Ensure a minimum usable range between clean and dirty
-  if (cleanAir - DIRTY_AIR_GAS < 10000.0f) {
-    cleanAir = DIRTY_AIR_GAS + 10000.0f;
-  }
-
-  float g = gasResistanceOhms;
-
-  // Clamp values
-  if (g > cleanAir) g = cleanAir;
-  if (g < DIRTY_AIR_GAS) g = DIRTY_AIR_GAS;
-
-  // Map clean -> 0, dirty -> 500
-  float norm = (cleanAir - g) / (cleanAir - DIRTY_AIR_GAS);
-  float idx = norm * 500.0f;
-
-  return idx;
-}
-
-
-
-// =================================================
-// Air quality classification
-// =================================================
-AirQualityState calculateAirQualityState() {
-  int pmScore  = 0;
-  int vocScore = 0;
-
-  // PM2.5 thresholds (ug/m3)
-  if      (pm2_5 < 12)  pmScore = 0;
-  else if (pm2_5 < 35)  pmScore = 1;
-  else if (pm2_5 < 55)  pmScore = 2;
-  else                  pmScore = 3;
-
-  // VOC index thresholds
-  if      (vocIndex < 100) vocScore = 0;
-  else if (vocIndex < 200) vocScore = 1;
-  else if (vocIndex < 350) vocScore = 2;
-  else                     vocScore = 3;
-
-  int overall = max(pmScore, vocScore);
-
-  switch (overall) {
-    case 0: return AQ_GOOD;
-    case 1: return AQ_MODERATE;
-    case 2: return AQ_WARNING;
-    default: return AQ_DANGEROUS;
-  }
-}
-
-// =================================================
-// OLED drawing via U8g2
-// =================================================
-void drawOledScreen(AirQualityState state, bool blinkWarning) {
-  u8g2.clearBuffer();
-
-  const char* statusText;
-  switch (state) {
-    case AQ_GOOD:      statusText = "GOOD";   break;
-    case AQ_MODERATE:  statusText = "OK";     break;
-    case AQ_WARNING:   statusText = "WARN";   break;
-    case AQ_DANGEROUS: statusText = "DANGER"; break;
-    default:           statusText = "???";    break;
-  }
-
-  // Top banner: in WARN/DANGER we can blink by hiding text every other frame
-  if (!(state >= AQ_WARNING && blinkWarning)) {
-    u8g2.setFont(u8g2_font_helvB18_tf);
-    u8g2.drawStr(0, 22, statusText);
-  }
-
-  u8g2.setFont(u8g2_font_6x12_tf);
-
-  char line[32];
-  if (pmStale) {
-    snprintf(line, sizeof(line), "PM2.5: --- ug/m3");
-  } else {
-    snprintf(line, sizeof(line), "PM2.5: %.1f ug/m3", pm2_5);
-  }
-  u8g2.drawStr(0, 36, line);
-
-  snprintf(line, sizeof(line), "VOC idx: %.0f", vocIndex);
-  u8g2.drawStr(0, 48, line);
-
-  snprintf(line, sizeof(line), "T: %.1fC  RH: %.0f%%", temperature, humidity);
-  u8g2.drawStr(0, 60, line);
-
-  u8g2.sendBuffer();
+  server.handleClient();
+  delay(10);
 }
