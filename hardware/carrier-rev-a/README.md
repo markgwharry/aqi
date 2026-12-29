@@ -16,17 +16,24 @@ A 76 x 50 mm two-layer board that replaces the wiring loom and adds a CO2 sensor
 
 ## Measure before ordering
 
-These sizes came from drawings or photos, not from the parts themselves.
+Confirmed from makers' drawings or models: XIAO S3 (USB 1.5 mm past its edge, 1.25 mm board), Harwin
+M20-782 sockets (8.5 mm) and M20-999 headers (2.54 mm), JST XH (9.8 mm with its plug in), BME688 outline,
+and the SCD43's 22 x 22 mm outline, 3.2 mm holes and pin order.
+
+**Sockets must be 8.5 mm tall** to fit the case: one 4-way for the screen, two 7-way for the XIAO. Harwin's
+M20-782 range has no 7-way; LCSC C53244583 is listed at 8.5 mm.
+
+Still to check on the real parts:
 
 - [ ] OLED: board 35.4 x 33.5 mm; pin row centred, 1.75 mm from the top edge
 - [ ] OLED pin order. Bridge **both** jumpers 1-2 for `GND VCC SCL SDA`, or **both** 2-3 for `VCC GND SCL SDA`. The wrong pair feeds the screen backwards and could kill it; mixing them leaves it unpowered; bridging all three pads of one jumper shorts the 3.3 V supply. If SCL and SDA are the other way round, the board needs a change.
 - [ ] BME688, sensor side up, pins at the bottom: `3-5V SDA SCL (unused) GND`, left to right
-- [ ] SCD43, sensor side up, pins at the top: `GND 3V3 SDA SCL`, left to right
+- [ ] SCD43: distance from its pin row to the board edge (read off a picture)
 - [ ] Print the board 1:1 from KiCad and lay every part on it
 
 ## Not done yet
 
-- The firmware has no SCD43 support, and no build for the C6.
+- The firmware has no build for the C6. SCD43 support is written, but not tried on a real sensor.
 - WiFi range is untested. The aerial area has no copper, but the aerial still sits mid-board behind the OLED. The external aerial is the fallback.
 - `fab/draft` is for quoting and review. Copy it to `fab/v1.0` when you order, and keep that unchanged.
 

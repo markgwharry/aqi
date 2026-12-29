@@ -12,6 +12,9 @@ struct ScreenData {
   bool gasWarming = false;
   bool gasLearned = false;
   float gasIndex = 0;
+  bool co2Fitted = false;  // adds a CO2 line and shortens the graph
+  bool co2Ok = false;
+  float co2 = 0;
   bool climateOk = false;
   float temperature = 0;
   float humidity = 0;
@@ -28,7 +31,7 @@ inline const char* stateWord(AirQualityState s) {
   }
 }
 
-// PM2.5 big on the left; status, gas, climate and the last hour on the right.
+// PM2.5 big on the left; status, CO2, gas, climate and the last hour on the right.
 // Only calls that U8g2's C and C++ APIs share, so the host preview can run it.
 inline void drawScreen(U8G2& g, const ScreenData& d, const Trend& trend) {
   char s[24];
@@ -50,17 +53,26 @@ inline void drawScreen(U8G2& g, const ScreenData& d, const Trend& trend) {
   }
 
   g.setFont(u8g2_font_6x10_tf);
+  int y = 26;
+  if (d.co2Fitted) {
+    y = 24;
+    if (d.co2Ok) snprintf(s, sizeof(s), "CO2 %.0f", d.co2);
+    else         snprintf(s, sizeof(s), "CO2 --");
+    g.drawStr(RX, y, s);
+    y += 10;
+  }
   if (d.gasOk)           snprintf(s, sizeof(s), "Gas %s%.0f", d.gasLearned ? "" : "~", d.gasIndex);
   else if (d.gasWarming) snprintf(s, sizeof(s), "Gas warming");
   else                   snprintf(s, sizeof(s), "Gas --");
-  g.drawStr(RX, 26, s);
+  g.drawStr(RX, y, s);
+  y += d.co2Fitted ? 10 : 11;
   if (d.climateOk) {
     snprintf(s, sizeof(s), "%.0f\xb0 %.0f%%", d.temperature, d.humidity);
-    g.drawStr(RX, 37, s);
+    g.drawStr(RX, y, s);
   }
 
   // Scale never drops under 35 ug/m3, so clean air reads as a flat, low line.
-  const int BASE = 60, H = 18;
+  const int BASE = 60, H = d.co2Fitted ? 13 : 18;
   float top = fmaxf(35.0f, trend.peak());
   for (int i = 1; i < trend.size(); i++) {
     if (isnan(trend.at(i - 1)) || isnan(trend.at(i))) continue;  // leave a gap
