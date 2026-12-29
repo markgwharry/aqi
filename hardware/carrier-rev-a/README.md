@@ -1,0 +1,41 @@
+# AQI carrier, rev A
+
+A 76 x 50 mm two-layer board that replaces the wiring loom and adds a CO2 sensor.
+**Draft: do not order until the measurements below are ticked off.**
+
+| Front | Back |
+|---|---|
+| ![Front](docs/front.png) | ![Back](docs/back.png) |
+
+- **Front:** 1.3" OLED (on a socket), Pimoroni BME688, Soldered SCD43.
+- **Back:** XIAO ESP32-C6 or S3 on headers, dust sensor plug, spare Qwiic socket, test points.
+- **Power and flashing:** the XIAO's own USB-C, at the board edge. No USB pigtail.
+- **Sensor supply:** a separate 3.3 V regulator (U2), because the SCD43 needs under 30 mV of ripple.
+- **Slots:** keep the XIAO's warmth away from the gas and CO2 sensors. There is no ground pour on their side.
+- **Pins:** SDA D4, SCL D5, dust sensor TX to D7, RX to D6. These match the `xiao_s3` build in `platformio.ini`.
+
+## Measure before ordering
+
+These sizes came from drawings or photos, not from the parts themselves.
+
+- [ ] OLED: board 35.4 x 33.5 mm; pin row centred, 1.75 mm from the top edge
+- [ ] OLED pin order. Bridge **both** jumpers 1-2 for `GND VCC SCL SDA`, or **both** 2-3 for `VCC GND SCL SDA`. Mixing them shorts the supply. If SCL and SDA are the other way round, the board needs a change.
+- [ ] BME688, sensor side up, pins at the bottom: `3-5V SDA SCL (unused) GND`, left to right
+- [ ] SCD43, sensor side up, pins at the top: `GND 3V3 SDA SCL`, left to right
+- [ ] Print the board 1:1 from KiCad and lay every part on it
+
+## Not done yet
+
+- The firmware has no SCD43 support, and no build for the C6.
+- WiFi range is untested. The aerial area has no copper, but the aerial still sits mid-board behind the OLED. The external aerial is the fallback.
+- `fab/draft` is for quoting and review. Copy it to `fab/v1.0` when you order, and keep that unchanged.
+
+## Changing it
+
+Needs KiCad 10. The board is generated, so edit the scripts: hand edits in KiCad are overwritten on the next run.
+
+    ./check.sh     # rebuilds, then fails on any ERC or DRC finding
+    ./export.sh    # factory files, STEP model, schematic PDF
+
+`make_kicad.py` holds the circuit and module footprints; `make_pcb.py` holds placement and routing.
+The XIAO footprint is copied from `kicad-lib`, minus silkscreen that ran over pads and the board edge.
