@@ -19,7 +19,7 @@ A 76 x 50 mm two-layer board that replaces the wiring loom and adds a CO2 sensor
 These sizes came from drawings or photos, not from the parts themselves.
 
 - [ ] OLED: board 35.4 x 33.5 mm; pin row centred, 1.75 mm from the top edge
-- [ ] OLED pin order. Bridge **both** jumpers 1-2 for `GND VCC SCL SDA`, or **both** 2-3 for `VCC GND SCL SDA`. Mixing them shorts the supply. If SCL and SDA are the other way round, the board needs a change.
+- [ ] OLED pin order. Bridge **both** jumpers 1-2 for `GND VCC SCL SDA`, or **both** 2-3 for `VCC GND SCL SDA`. The wrong pair feeds the screen backwards and could kill it; mixing them leaves it unpowered; bridging all three pads of one jumper shorts the 3.3 V supply. If SCL and SDA are the other way round, the board needs a change.
 - [ ] BME688, sensor side up, pins at the bottom: `3-5V SDA SCL (unused) GND`, left to right
 - [ ] SCD43, sensor side up, pins at the top: `GND 3V3 SDA SCL`, left to right
 - [ ] Print the board 1:1 from KiCad and lay every part on it
