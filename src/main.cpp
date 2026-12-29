@@ -8,6 +8,7 @@
 
 #include "air_quality.h"
 #include "pms_parser.h"
+#include "scd4x.h"
 #include "screen.h"
 
 // -------------------- WiFi ---------------------
@@ -17,7 +18,7 @@ const char* WIFI_PASS = "YOUR_PASSWORD";
 WebServer server(80);
 
 // -------------------- Pins ---------------------
-// Set per board in platformio.ini. The OLED and BME688 share one I2C bus,
+// Set per board in platformio.ini. The OLED, BME688 and SCD43 share one I2C bus,
 // because the ESP32-C3 has only one I2C controller.
 const int I2C_SDA    = PIN_I2C_SDA;
 const int I2C_SCL    = PIN_I2C_SCL;
@@ -30,6 +31,8 @@ const uint32_t PMS_WARMUP_MS     = 30000;           // fan spin-up, from Plantow
 const uint32_t PMS_TIMEOUT_MS    = 10000;           // it sends at least every 2.3 s
 const uint32_t GAS_WARMUP_MS     = 5UL * 60 * 1000;
 const uint32_t BME_TIMEOUT_MS    = 30000;
+const uint32_t CO2_POLL_MS       = 1000;            // it has a new reading every 5 s
+const uint32_t CO2_TIMEOUT_MS    = 30000;
 const uint32_t TREND_INTERVAL_MS = 60000;
 const uint32_t SAVE_INTERVAL_MS  = 60UL * 60 * 1000;
 const uint32_t BLINK_MS          = 500;
@@ -38,6 +41,21 @@ const uint32_t BLINK_MS          = 500;
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 Adafruit_BME680 bme(&Wire);   // also drives the BME688
 Preferences prefs;
+
+struct WireBus {
+  bool write(uint8_t addr, const uint8_t* data, int len) {
+    Wire.beginTransmission(addr);
+    Wire.write(data, len);
+    return Wire.endTransmission() == 0;
+  }
+  bool read(uint8_t addr, uint8_t* data, int len) {
+    if (Wire.requestFrom((int)addr, len) != len) return false;
+    for (int i = 0; i < len; i++) data[i] = Wire.read();
+    return true;
+  }
+  void wait(uint32_t ms) { delay(ms); }
+} wireBus;
+Scd4x<WireBus> scd(wireBus);   // optional SCD40, SCD41 or SCD43
 
 // -------------------- State --------------------
 PmsParser pms;
@@ -56,12 +74,36 @@ float temperature = 0, humidity = 0, gasOhms = 0, vocIndex = 0;
 bool gasSeen = false;
 uint32_t gasLastMs = 0;
 
+bool co2Fitted = false;   // latched once it has answered, so losing it later is a fault
+bool co2Seen = false;
+uint32_t co2LastMs = 0;    // last reading, or last try at starting it
+uint16_t co2Ppm = 0;
+
+bool co2Ok() { return co2Seen && millis() - co2LastMs < CO2_TIMEOUT_MS; }
 bool pmOk()  { return pmSeen && pmWarm && millis() - pmLastMs < PMS_TIMEOUT_MS; }
 bool bmeOk() { return bmeSeen && millis() - bmeLastMs < BME_TIMEOUT_MS; }
 bool gasOk() { return gasSeen && millis() - gasLastMs < BME_TIMEOUT_MS; }
 
 AirQualityState currentState() {
-  return overallState(pmOk(), pms.reading().pm2_5, gasOk(), vocIndex);
+  return overallState(pmOk(), pms.reading().pm2_5, gasOk(), vocIndex,
+                      co2Fitted, co2Ok(), co2Ppm);
+}
+
+// -------------------- SCD43 --------------------
+void startCo2() {
+  co2Seen = false;
+  co2LastMs = millis();
+  if (scd.begin()) co2Fitted = true;
+  else Serial.println(co2Fitted ? F("SCD43 has stopped answering") : F("No SCD43, so no CO2 reading"));
+}
+
+void readCo2() {
+  if (scd.poll(co2Ppm)) {
+    co2Seen = true;
+    co2LastMs = millis();
+  } else if (millis() - co2LastMs >= CO2_TIMEOUT_MS) {
+    startCo2();
+  }
 }
 
 // -------------------- BME688 -------------------
@@ -98,6 +140,7 @@ void readBme() {
   gasOhms = bme.gas_resistance;
   bmeSeen = true;
   bmeLastMs = now;
+  if (co2Ok()) scd.setPressure(bme.pressure);
 
   // The heater needs a few minutes; learning from it earlier would skew the baseline
   if (gasOhms <= 0 || now - bmeStartMs < GAS_WARMUP_MS) return;
@@ -131,6 +174,7 @@ void handleDataRequest() {
   json += ",\"humidity\":" + num(bmeOk(), humidity, 1);
   json += ",\"gas_resistance_ohms\":" + num(bmeOk(), gasOhms, 0);
   json += ",\"voc_index\":" + num(gasOk(), vocIndex, 0);
+  json += ",\"co2_ppm\":" + num(co2Ok(), co2Ppm, 0);
   json += ",\"voc_learned\":" + String(gas.learned() ? "true" : "false");
   json += ",\"air_quality\":\"" + String(stateName(currentState())) + "\"";
   json += ",\"uptime_ms\":" + String(millis()) + "}";
@@ -157,6 +201,9 @@ void updateScreen() {
   d.gasWarming = bmeOk() && !d.gasOk;
   d.gasLearned = gas.learned();
   d.gasIndex = vocIndex;
+  d.co2Fitted = co2Fitted;
+  d.co2Ok = co2Ok();
+  d.co2 = co2Ppm;
   d.climateOk = bmeOk();
   d.temperature = temperature;
   d.humidity = humidity;
@@ -165,8 +212,8 @@ void updateScreen() {
 }
 
 void logReadings() {
-  Serial.printf("PM2.5=%s ug/m3, gas=%s (%.0f ohm, baseline %.0f after %.1f h), T=%s C, RH=%s %%, %s\n",
-                num(pmOk(), pms.reading().pm2_5, 0).c_str(), num(gasOk(), vocIndex, 0).c_str(),
+  Serial.printf("PM2.5=%s ug/m3, CO2=%s ppm, gas=%s (%.0f ohm, baseline %.0f after %.1f h), T=%s C, RH=%s %%, %s\n",
+                num(pmOk(), pms.reading().pm2_5, 0).c_str(), num(co2Ok(), co2Ppm, 0).c_str(), num(gasOk(), vocIndex, 0).c_str(),
                 gasOhms, gas.baseline(), gas.hours(),
                 num(bmeOk(), temperature, 1).c_str(), num(bmeOk(), humidity, 0).c_str(),
                 stateName(currentState()));
@@ -196,10 +243,11 @@ void setup() {
   server.begin();
   splash(ip.c_str());
   delay(1500);
+  startCo2();
 }
 
 void loop() {
-  static uint32_t lastBme = 0, lastTrend = 0, lastSave = 0, lastDraw = 0;
+  static uint32_t lastBme = 0, lastTrend = 0, lastSave = 0, lastDraw = 0, lastCo2 = 0;
   static bool first = true;
   uint32_t now = millis();
   if (now >= PMS_WARMUP_MS) pmWarm = true;
@@ -216,6 +264,10 @@ void loop() {
     lastBme = now;
     readBme();
     logReadings();
+  }
+  if (now - lastCo2 >= CO2_POLL_MS) {
+    lastCo2 = now;
+    readCo2();
   }
   if (now - lastTrend >= TREND_INTERVAL_MS) {
     lastTrend = now;

@@ -1,0 +1,5 @@
+*.kicad_prl
+fp-info-cache
+*-backups/
+_autosave-*
+__pycache__/

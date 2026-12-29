@@ -19,14 +19,26 @@ inline AirQualityState classifyVoc(float index) {
   return AQ_DANGEROUS;
 }
 
-// The worse of the two. A missing sensor can still raise an alarm through the
-// other one, but the air is never called good or OK unless both are working.
-inline AirQualityState overallState(bool pmOk, float pm, bool vocOk, float voc) {
-  AirQualityState p = pmOk ? classifyPm(pm) : AQ_UNKNOWN;
-  AirQualityState v = vocOk ? classifyVoc(voc) : AQ_UNKNOWN;
-  AirQualityState worst = p > v ? p : v;
+// Indoor CO2 in ppm. It rises as people breathe, so it shows stale air, not fumes.
+inline AirQualityState classifyCo2(float ppm) {
+  if (ppm < 800) return AQ_GOOD;
+  if (ppm < 1500) return AQ_MODERATE;
+  if (ppm < 5000) return AQ_WARNING;
+  return AQ_DANGEROUS;   // 5000 ppm is the usual 8-hour workplace limit
+}
+
+// The worst of them. A missing sensor can still raise an alarm through the
+// others, but the air is never called good or OK unless all of them are working.
+// CO2 is optional, so it only counts on a unit that has the sensor.
+inline AirQualityState overallState(bool pmOk, float pm, bool vocOk, float voc,
+                                    bool co2Fitted = false, bool co2Ok = false, float co2 = 0) {
+  AirQualityState worst = AQ_UNKNOWN;
+  auto add = [&worst](AirQualityState s) { if (s > worst) worst = s; };
+  if (pmOk) add(classifyPm(pm));
+  if (vocOk) add(classifyVoc(voc));
+  if (co2Ok) add(classifyCo2(co2));
   if (worst >= AQ_WARNING) return worst;
-  if (!pmOk || !vocOk) return AQ_UNKNOWN;
+  if (!pmOk || !vocOk || (co2Fitted && !co2Ok)) return AQ_UNKNOWN;
   return worst;
 }
 

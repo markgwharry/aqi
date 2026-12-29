@@ -1,0 +1,1 @@
+(sym_lib_table (version 7) (lib (name "aqi") (type "KiCad") (uri "${KIPRJMOD}/lib/aqi.kicad_sym") (options "") (descr "AQI carrier parts")))
